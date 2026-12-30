@@ -1,0 +1,26 @@
+{
+  "idemu/mgu21_profile_generator.py": {
+    "before": null,
+    "after": "4de8010e5f774f412264bbc790d2e169e2e8cf845e30d4f42962d2939758014d"
+  },
+  "idemu/mgu21_profile_catalog.json": {
+    "before": null,
+    "after": "de32353e1bfd012ca8b27b3099c410948fbe49d965c101e33047a726e3ea8e37"
+  },
+  "idemu/mgu21_profile_preview.py": {
+    "before": null,
+    "after": "81ded340a76245b679054d9ee23428a5e6c84e882f736f11de83737b9985b35d"
+  },
+  "idemu/web/mgu21-profile-preview.html": {
+    "before": null,
+    "after": "e1b4e35440e0b5a777e44abe214d758e5de92b157a5c2e4118370adcdabed252"
+  },
+  "idemu/server.py": {
+    "before": "11761cb3c1ebaf47451365399ecc533dfd8cd916c5dffed99f309672473f7520",
+    "after": "2692fb631ba47d5b3fecdac6552d6115f437e7809c52dd1115fbb4f7e7b01982"
+  },
+  "idemu/web/coding.js": {
+    "before": "9e685ef7671a9b8adff69bd6883d706d42f75673afb11c41a65cd678d3eb5e70",
+    "after": "e8a4ae8040051368b0daa662ce62c8e0a16165bc890a2863d244366e3100dfe1"
+  }
+}

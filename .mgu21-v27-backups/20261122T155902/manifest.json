@@ -1,0 +1,15 @@
+{
+  "timestamp": "20261122T155902",
+  "root": "/Users/edo/Documents/Code/IDEmu",
+  "previous_sha": "39b6ad22d1da28b9e590f96bbec218f192320a155e695cf4b681e2868ce89a26",
+  "patched_sha": "2c6c5db67a2af94d2395c35ad276e4a6d722c2080b9726623dd9ed1bac2712b8",
+  "lib_sha": "615f19647382920e9cf29094e771ebbd6aae64ac8bfd03f94dfb0febebf4e1fd",
+  "source_sha": "8f2e2a6b63cde3a727b75fbc08ed5b61589af06950acbd21f3561f308a75e6c1",
+  "touched": [
+    "idemu/mgu21.py"
+  ],
+  "created": [
+    "mgu21/bin/libidemu-uinput.so",
+    "mgu21/bin/libidemu-uinput.c"
+  ]
+}

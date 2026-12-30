@@ -1,0 +1,9 @@
+{
+  "repo": "/Users/edo/Documents/Code/IDEmu",
+  "original_js_sha": "435a81e5399e2da3ba4ac565996d0e6f50f5d6946ebbcc5f943786870930dd8c",
+  "modified_js_sha": "9e685ef7671a9b8adff69bd6883d706d42f75673afb11c41a65cd678d3eb5e70",
+  "created_shas": {
+    "idemu/web/mgu21-cafd.html": "27c7c7869beb89ad9ee28eb857cc3fde6786367d6a6b32c8c2586b569458c796",
+    "idemu/web/mgu21-cafd-data.json": "596d099034b7a9fc7d7bffb18b2918f3ef6ed8c310a414512450cdc7cc5ddbfb"
+  }
+}

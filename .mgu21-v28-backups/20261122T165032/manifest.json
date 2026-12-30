@@ -1,0 +1,17 @@
+{
+  "version": "V28",
+  "date": "20261122T165032",
+  "repo": "/Users/edo/Documents/Code/IDEmu",
+  "before_runtime": "39b6ad22d1da28b9e590f96bbec218f192320a155e695cf4b681e2868ce89a26",
+  "before_binary": "606e756da4271cdc4549b389f33c4488517a3a73aad47131216172a58abf17f4",
+  "after_runtime": "0f4f64edb25bc900bd1572d83d1afc186a282361f4aa7c5caf170b052cc1a037",
+  "after_binary": "57dfee385046915850e15fa42068e916a17b17e522773ef4df8112ad50aae839",
+  "source": "9bc372e0e145073944caa0971c973de65a69587985f0c52f62de5c5e340f1a27",
+  "modified": [
+    "idemu/mgu21.py",
+    "mgu21/bin/idemu-wl-touch"
+  ],
+  "created": [
+    "mgu21/bin/idemu-wl-v28.c"
+  ]
+}

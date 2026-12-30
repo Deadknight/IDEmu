@@ -1,0 +1,14 @@
+{
+  "version": "V29",
+  "time": "20261122T170856",
+  "before_runtime": "0f4f64edb25bc900bd1572d83d1afc186a282361f4aa7c5caf170b052cc1a037",
+  "before_bridge": "57dfee385046915850e15fa42068e916a17b17e522773ef4df8112ad50aae839",
+  "after_runtime": "3c0ad83a406eec15f0d7457c88c63dff2062c903ab05537587f09a699bd96f64",
+  "after_bridge": "642717a8c626a66c8198a1b4e34590594738ed99cf3f0ca290578e9c22c1e041",
+  "before_interpreter": "/lib64/ld-linux-x86-64.so.2",
+  "after_interpreter": "/lib/ld-linux-x86-64.so.2",
+  "changed": [
+    "idemu/mgu21.py",
+    "mgu21/bin/idemu-wl-touch"
+  ]
+}

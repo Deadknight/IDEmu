@@ -1,0 +1,381 @@
+"""MGU21 laboratory: reuse IDEmu Mgu7Runtime UI/input/console, V18 verified boot bundle.
+No native CAFD address assumptions; text coding experiments only. Source V5 always snapshot.
+"""
+import os, sys, time, json, re, shutil, socket, threading, subprocess, hashlib, base64, io, zipfile, traceback, shlex
+from pathlib import Path
+from datetime import datetime, timezone
+from . import runtime, mgu7, coding, mgu21_boot as boot
+ROOT=Path(__file__).resolve().parent.parent
+ASSETS=ROOT/'mgu21'
+
+def config(): return json.loads((ASSETS/'config.json').read_text())
+def image_ready():
+    try: boot.choose(Path.home()/'Downloads',config()['v5']); return True
+    except Exception: return False
+
+def catalog():
+    return json.loads((ASSETS/'coding_inventory.json').read_text())['params']
+def choices(p): return list(dict.fromkeys([p['factory_raw']]+p['options_raw']))
+def describe(env, env_dir):
+    """MGU21 firmware text selectors: G70 metadata is UI reference only; NOT native coding."""
+    from . import coding8 as c8
+    from . import coding as c6
+    extra=env.get('coding',{}).get('extra',{})
+    pop={p[0]:p for p in c8.POPULAR}
+    rows=[]
+    for p in catalog():
+        opts=choices(p); n=p['name']; v=extra.get(n,0)
+        if type(v) is not int or not 0<=v<len(opts):v=0
+        q=pop.get(n)
+        area=p['group'].split('.',1)[-1]
+        rows.append(dict(name=n,
+            label=q[2] if q else c6._humanize(n),
+            desc=(q[3]+' — ' if q else '')+'MGU21 firmware text; native CAFD unverified',
+            group=area,bits=0,max=len(opts)-1,
+            options=[dict(value=i,raw=x,label=c6.value_label(n,x)) for i,x in enumerate(opts)],
+            factory=0,value=v,coded=(v!=0),popular=q[1] if q else None))
+    groups=sorted({r['group'] for r in rows})
+    ords=[q[0] for q in c8.POPULAR if any(r['name']==q[0] for r in rows)]
+    pops=list(dict.fromkeys(q[1] for q in c8.POPULAR if q[0] in ords))
+    return dict(params=rows,
+        groups=[dict(id=g,label=c8.AREA_LABELS.get(g,g.replace('_',' ').title())) for g in groups],
+        popular_order=ords,popular_groups=pops,
+        backups=coding.list_backups(env_dir),experimental_text=True)
+
+def validate(extra):
+    ps={p['name']:p for p in catalog()}; out={}
+    for n,v in extra.items():
+        if n not in ps or type(v) is not int or not 0<=v<len(choices(ps[n])): raise ValueError('Invalid MGU21 text selection: '+str(n))
+        if v:
+            if not re.fullmatch(r'[A-Za-z0-9_. +:/()-]{0,100}',choices(ps[n])[v]):raise ValueError('Unsupported text literal: '+n)
+            out[n]=v
+    return out
+
+def apply_text_script(env):
+    # sed exact lines, count matches, safe enum whitelist. No raw memory writes.
+    extra=validate(env.get('coding',{}).get('extra',{})); ps={p['name']:p for p in catalog()}
+    lines=['CF=/mnt/dataro/data/hmi8/MGU22_Coding.txt','if [ -f "$CF" ]; then','$B cp "$CF" /tmp/mgu21-factory.txt','ok=1']
+    # Test from pristine factory file, rather than V17 hardcoded G20 edits.
+    for n,v in sorted(extra.items()):
+        value=choices(ps[n])[v]
+        if not re.fullmatch(r'[A-Za-z0-9_. +:/()-]{0,100}',value): raise ValueError('Unsupported text literal: '+n)
+        pat='^[[:space:]]*"'+n+'"[[:space:]]*:'
+        # Values are constrained above, sed delimiter and replacement safe.
+        sed='s|\\("'+n+'"[[:space:]]*:[[:space:]]*"\\)[^"]*"|\\1'+value+'"|'
+        lines+=['if [ "$($B grep -c '+shlex.quote(pat)+' "$CF")" = 1 ]; then', '$B sed '+shlex.quote(sed)+' "$CF" >/tmp/mgu21-coding-next && $B cp /tmp/mgu21-coding-next "$CF" || ok=0','else ok=0; fi']
+    lines+=['if [ "$ok" = 1 ]; then $B echo MGU21_TEXT_EXPERIMENT_WRITTEN=1; $B sha256sum "$CF"; else $B cp /tmp/mgu21-factory.txt "$CF"; $B echo MGU21_TEXT_EXPERIMENT_FAILED=1; fi','fi']
+    return '\n'.join(lines)+'\n'
+
+class Mgu21Runtime(mgu7.Mgu7Runtime):
+    kind='mgu21'; disp=(2880,960)
+    def __init__(self,env_dir,env):
+        super().__init__(env_dir,env); self.disp=(2880,960); self._serial_lock=threading.Lock(); self._ready=False; self._report_done=False; self._boot_done=threading.Event(); self._report_lock=threading.Lock(); self._stopping=False
+    def snapshot_info(self): return {'valid':False,'size':0,'enabled':False}
+    def start(self,cold=False):
+        if not image_ready(): raise RuntimeError('V5 LOADER_OK image not available')
+        validate(self.env.get('coding',{}).get('extra',{}))
+        for d in (self.run,self.logd): os.makedirs(d,exist_ok=True)
+        for n in ('frame.rgba','gl.sock','inp.sock','shell.sock'):
+            p=Path(self.run)/n
+            if p.exists() or p.is_symlink(): p.unlink()
+        for n in ('error.txt','last_frame.png','input.log'):
+            p=Path(self.logd)/n
+            if p.is_file():p.unlink()
+        self.state='booting';self.err=None;self.t0=time.time();self.boot_kind='cold';self.stop_ev.clear();self._fm=None;self._lastseq=None;self.coding_blob=None;self.step='Preparing verified MGU21 runtime';self.pct=2
+        threading.Thread(target=self._boot_thread,daemon=True).start()
+    def _con_write(self,d):
+        with self._serial_lock:
+            if not self._ready or not self.q or self.q.poll() is not None: raise OSError('Guest console not ready')
+            self.q.stdin.write(d);self.q.stdin.flush()
+    def guest(self,cmd): self._con_write((cmd+'\n').encode())
+    def send_cmd(self,line):
+        with open(Path(self.logd)/'input.log','a') as f:f.write('%.3f socket=%s %s\n'%(time.time(),bool(self._inp),line))
+        super().send_cmd(line)
+    def _console_tail(self):
+        try:
+            with open(Path(self.logd)/'console.log','rb') as f:
+                f.seek(0,2)
+                while not self.stop_ev.is_set():
+                    d=f.read(65536)
+                    if d:
+                        if self.mux:self.mux.feed(d)
+                    else:time.sleep(.1)
+        except OSError:pass
+    def _boot_thread(self):
+        w=Path(self.logd); r=Path(self.run); files=[]
+        try:
+            cfg=config(); repo=Path(cfg['original_repo']); src=boot.choose(Path.home()/'Downloads',cfg['v5'])
+            bridge={n:repo/'idemu/guest7'/n for n in ('idemu-wl','libEGL.so.1')}
+            for n,h in {'idemu-wl':'7b7768631320142f1a724faf652037479965fb33d6ea7226aac4426b09001b44','libEGL.so.1':'1a9daae77287c9b0f6e9e664dc161f4354fdcade241f6b4749b64904aa6a08eb'}.items():
+                if hashlib.sha256(bridge[n].read_bytes()).hexdigest()!=h:raise RuntimeError('Unsupported original bridge '+n)
+            # IDEMU_MGU21_V21_TOUCH_AND_CODING
+            # Keep the verified iDrive7 bridge source unchanged, but use a separate
+            # Wayland wl_touch-aware executable for MGU21 only.
+            bridge['idemu-wl'] = repo/'mgu21/bin/idemu-wl-touch'
+            # IDEMU_MGU21_V28_POINTER_TRACE
+            # IDEMU_MGU21_V32_WL_KEYMAP
+            # IDEMU_MGU21_V29_ELF_INTERP
+            if hashlib.sha256(bridge['idemu-wl'].read_bytes()).hexdigest() != '7e386c7acc45eecf125beee0116131b035266aa1331be3a531618d947552b02c':
+                raise RuntimeError('MGU21 wl_touch ELF integrity check failed')
+            # IDEMU_MGU21_V197_WAYLAND_FRAME: separate opt-in candidate.
+            _v197_enabled = os.environ.get('IDEMU_MGU21_EXPERIMENTAL_WAYLAND_FRAME') == '1'
+            if _v197_enabled:
+                import zlib as _v197_zlib
+                _v197_data = _v197_zlib.decompress(base64.b64decode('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', validate=True))
+                if hashlib.sha256(_v197_data).hexdigest() != '9d79e62c9428d3b9ec79d59f6263f1a3236dbc2ddabddb1b0c34b385896fcbaf':
+                    raise RuntimeError('V197 compositor candidate integrity check failed')
+                _v197_dir = r/'bridge'; _v197_dir.mkdir(exist_ok=True)
+                _v197_path = _v197_dir/'idemu-wl-v197'
+                if _v197_path.is_symlink(): raise RuntimeError('V197 unexpected candidate symlink')
+                _v197_path.write_bytes(_v197_data)
+                if hashlib.sha256(_v197_path.read_bytes()).hexdigest() != '9d79e62c9428d3b9ec79d59f6263f1a3236dbc2ddabddb1b0c34b385896fcbaf': raise RuntimeError('V197 staged candidate mismatch')
+                bridge['idemu-wl'] = _v197_path
+            (w/'v197_wayland.txt').write_text(('candidate' if _v197_enabled else 'original')+' '+hashlib.sha256(bridge['idemu-wl'].read_bytes()).hexdigest()+'\n')
+            print('V197_WAYLAND='+('candidate' if _v197_enabled else 'original'), flush=True)
+            shim=base64.b64decode(boot.SHIM_B64,validate=True); payload=base64.b64decode(boot.MS_GUEST_B64,validate=True); sb=base64.b64decode(boot.MS_SOURCE_B64,validate=True)
+            for data,h in ((shim,boot.SHIM_SHA256),(payload,boot.MS_GUEST_SHA256),(sb,boot.MS_SOURCE_SHA256)):
+                if hashlib.sha256(data).hexdigest()!=h:raise RuntimeError('Embedded bundle checksum mismatch')
+            pd=r/'bridge';pd.mkdir(exist_ok=True); (pd/'libGLESv2.so.2').write_bytes(payload);bridge['libGLESv2.so.2']=pd/'libGLESv2.so.2'
+            with zipfile.ZipFile(io.BytesIO(sb)) as z:
+                for n in ('glhost7.c','proto.h','gl_ids.h','gles_guest.c','gl_stubs.inc'): (pd/n).write_bytes(z.read(n))
+            source=pd/'glhost7.c';source.write_text(boot.patch_host_v14(boot.patch_host_v13(source.read_text(),False)))
+            hb=r/'glhost7'; key=hashlib.sha256(source.read_bytes()+sb).hexdigest(); stamp=r/'bridge.sha'
+            if not hb.is_file() or not stamp.is_file() or stamp.read_text()!=key:
+                with (w/'host_build.log').open('wb') as f: subprocess.run(['clang','-O2',str(source),'-framework','OpenGL','-o',str(hb)],stdout=f,stderr=subprocess.STDOUT,check=True)
+                stamp.write_text(key)
+            gs=str(r/'gl.sock'); ins=str(r/'inp.sock'); qemu,flags,_=boot.choose_qemu(repo,'serial',w/'qemu_transport.txt')
+            # Keep serial: V18 verified this exact transport. No new QEMU builds.
+            script=(ASSETS/'guest_start.sh').read_text(); marker="$B echo '=== V10 START SERVICES (diagnostic root, not systemd) ==='"
+            if script.count(marker)!=1:raise RuntimeError('Guest start marker mismatch')
+            script=script.replace('export IDEMU_V17_PROFILE=g20lci','export IDEMU_V17_PROFILE=factory',1)
+            # Keep proven hardware variant env but use the saved text selection instead of hardcoded edits.
+            script=script.replace(marker,apply_text_script(self.env)+'export IDEMU_V17_PROFILE=g20lci\n'+marker,1)
+            script=script.replace('while [ "$elapsed" -lt 330 ]; do','while :; do',1)
+            v28_end = "$B printf '%s%s\\n' IDEMU_MGU21_ V10_DONE"
+            p28 = script.rfind(v28_end)
+            if p28 < 0:
+                raise RuntimeError('V28 diagnostic end-marker missing')
+            script = script[:p28] + ("$B echo '=== MGU21 V28 WAYLAND INPUT TRACE ==='\n"
+                                     "$B grep -F '[mgu21-v28]' /tmp/v10-wl.log | $B tail -n 160 || true\n"
+                                     "$B grep -F '[mgu21-v32]' /tmp/v10-wl.log | $B tail -n 20 || true\n"
+                                     "$B echo '=== END MGU21 V28 WAYLAND INPUT TRACE ==='\n") + script[p28:]
+
+            script=script.replace('$B od -An -v -tx1 -N 64 /dev/shm/rawcodingdata 2>&1','$B od -An -v -tx1 /dev/shm/rawcodingdata 2>&1')
+            # IDEMU_MGU21_V30_HMI_WAYLAND_TRACE
+            # Only the Hmi8 process gets client-side wire tracing. No other service
+            # or Wayland compositor behavior changes; all changes are in snapshot RAM.
+            _v30_cmd = 'LD_PRELOAD=/tmp/idemu-gl/libidemu-invalidate.so /usr/bin/Hmi8 '
+            if script.count(_v30_cmd) != 1:
+                raise RuntimeError('V30 expected exactly one Hmi8 launch command')
+            script = script.replace(_v30_cmd, 'WAYLAND_DEBUG=client ' + _v30_cmd, 1)
+            _v30_end = "$B echo '=== MGU21 V28 WAYLAND INPUT TRACE ==='"
+            if script.count(_v30_end) != 1:
+                raise RuntimeError('V30 expected V28 diagnostic marker')
+            _v30_trace = ("$B echo '=== MGU21 V30 HMI CLIENT WAYLAND EVENTS ==='\n"
+                "$B echo V30_CLIENT_POINTER_RECORDS=$($B grep -c 'wl_pointer@' /tmp/v10-hmi.log 2>/dev/null || true)\n"
+                "$B echo V30_CLIENT_TOUCH_RECORDS=$($B grep -c 'wl_touch@' /tmp/v10-hmi.log 2>/dev/null || true)\n"
+                "$B echo V30_CLIENT_SEAT_RECORDS=$($B grep -c 'wl_seat@' /tmp/v10-hmi.log 2>/dev/null || true)\n"
+                # IDEMU_MGU21_V31_CONTROLLER_DIAGNOSTICS
+                "$B echo V31_CLIENT_KEYBOARD_RECORDS=$($B grep -c 'wl_keyboard@' /tmp/v10-hmi.log 2>/dev/null || true)\n"
+                "$B echo V31_CLIENT_KEY_EVENTS=$($B grep -Ec 'wl_keyboard@[^ ]+\\.key\\(' /tmp/v10-hmi.log 2>/dev/null || true)\n"
+                "$B grep -E 'wl_pointer@|wl_touch@|wl_seat@|wl_keyboard@' /tmp/v10-hmi.log 2>/dev/null | $B tail -n 240 || true\n"
+                "$B echo '=== END MGU21 V30 HMI CLIENT WAYLAND EVENTS ==='\n")
+            script = script.replace(_v30_end, _v30_trace + _v30_end, 1)
+            (w/'v30_wayland_trace.txt').write_text('V30: WAYLAND_DEBUG=client is enabled for Hmi8 only. Check console.log after Stop for V30_CLIENT_POINTER_RECORDS and wl_pointer@*.button events. Pointer messages observed on client do not prove the application processed them. This is NOT a touch fix.\n')
+
+            # IDEMU_MGU21_V65_FD_AB (OFF by default, opt-in only for future new starts)
+            if __import__('os').environ.get('IDEMU_MGU21_FD_AB', '') == '2048':
+                import re as _v65_re
+                _v65_rx = _v65_re.compile(r'(?m)^WAYLAND_DEBUG=client LD_PRELOAD=/tmp/idemu-gl/libidemu-invalidate\.so (?P<cmd>/usr/bin/Hmi8 [^\n]+?) >/tmp/v10-hmi\.log 2>&1 &$')
+                _v65_hits = list(_v65_rx.finditer(script))
+                if len(_v65_hits) != 1:
+                    raise RuntimeError('V65: unique final Hmi8 launch anchor not found; no A/B start')
+                _v65_hmi = _v65_hits[0]
+                _v65_replacement = ('(\n'
+                    '  if ! ulimit -Sn 2048; then echo V65_FD_AB_RAISE_FAILED; exit 90; fi\n'
+                    '  echo V65_FD_AB_SOFT=$(ulimit -Sn)\n'
+                    '  export WAYLAND_DEBUG=client LD_PRELOAD=/tmp/idemu-gl/libidemu-invalidate.so\n'
+                    '  exec ' + _v65_hmi.group('cmd') + '\n'
+                    ') >/tmp/v10-hmi.log 2>&1 &')
+                script = (script[:_v65_hmi.start()] + _v65_replacement + script[_v65_hmi.end():])
+                if 'V65_FD_AB_SOFT=' not in script:
+                    raise RuntimeError('V65: assembly verification failed')
+            # IDEMU_MGU21_V110_DLT_LOCAL: optional Hmi8-only local DLT print.
+            if __import__('os').environ.get('IDEMU_MGU21_DLT_LOCAL', '') == '1':
+                _v110_fd = '  export WAYLAND_DEBUG=client LD_PRELOAD=/tmp/idemu-gl/libidemu-invalidate.so\n'
+                _v110_plain = 'WAYLAND_DEBUG=client LD_PRELOAD=/tmp/idemu-gl/libidemu-invalidate.so /usr/bin/Hmi8 '
+                if script.count(_v110_fd) == 1 and script.count(_v110_plain) == 0:
+                    script = script.replace(_v110_fd, _v110_fd + '  export DLT_LOCAL_PRINT_MODE=FORCE_ON\n  echo V110_DLT_LOCAL_PRINT=FORCE_ON\n', 1)
+                elif script.count(_v110_plain) == 1 and script.count(_v110_fd) == 0:
+                    script = script.replace(_v110_plain, 'DLT_LOCAL_PRINT_MODE=FORCE_ON ' + _v110_plain, 1)
+                else:
+                    raise RuntimeError('V110: Hmi8 launch anchor mismatch; abort optional logging start')
+            # IDEMU_MGU21_V111_FAST_BOOT
+            _v111_audit = os.environ.get('IDEMU_MGU21_BOOT_AUDIT', '') == '1'
+            if not _v111_audit:
+                def _v111_strip_between(a, b):
+                    nonlocal script
+                    if script.count(a) != 1 or script.count(b) != 1:
+                        raise RuntimeError('V111 guest audit anchors mismatch')
+                    i, j = script.index(a), script.index(b)
+                    if i >= j: raise RuntimeError('V111 guest audit order mismatch')
+                    script = script[:i] + script[j:]
+                _v111_strip_between("$B echo '=== V10 ORIGINAL SERVICE UNITS ==='", 'export IDEMU_V17_PROFILE=factory')
+                _v111_strip_between(" $B echo '=== V17 FACTORY TXT BEGIN ==='", ' if [ "$IDEMU_V17_PROFILE" = g20lci ]; then')
+                _v111_strip_between("$B echo '=== V17 CODING FILE INVENTORY BEGIN ==='", 'CF=/mnt/dataro/data/hmi8/MGU22_Coding.txt\nif [ -f "$CF" ]; then\n$B cp "$CF" /tmp/mgu21-factory.txt')
+                # Initial V5 loader gate and per-file checks are retained. Hmi8
+                # itself will still report genuine loader/runtime errors.
+                _v111_strip_between("$B echo '=== V10 BRIDGE LOADER ==='", '# Scope the preload to Hmi8 only.')
+                script = script.replace("$B echo '=== V10 GRAPHICS BRIDGE ==='", "$B echo 'V111_FAST_BOOT=1 (repeated audits skipped)'\n$B echo '=== V10 GRAPHICS BRIDGE ==='", 1)
+                # Keep logs in guest files, not repeated copies over the UART.
+                script = script.replace('  $B tail -n 8 /tmp/v10-wl.log\n  $B tail -n 12 /tmp/v10-hmi.log\n', '', 1)
+            # IDEMU_MGU21_V119_CLEAN_RUNTIME
+            # Retain V65/V110 assembly and all service, graphics and coding setup.
+            # The legacy boot audit also restores the old input diagnostics.
+            _v119_trace = _v111_audit or os.environ.get('IDEMU_MGU21_INPUT_TRACE', '') == '1'
+            if not _v119_trace:
+                _v119_rx = re.compile(r'(?m)^(?:  export |DLT_LOCAL_PRINT_MODE=FORCE_ON )?WAYLAND_DEBUG=client (?=LD_PRELOAD=/tmp/idemu-gl/libidemu-invalidate\.so(?: |$))')
+                def _v119_quiet(m):
+                    return m.group(0).replace('WAYLAND_DEBUG=client ', '')
+                script, _v119_n = _v119_rx.subn(_v119_quiet, script)
+                if _v119_n != 1:
+                    raise RuntimeError('V119: expected one Hmi8 Wayland debug launch anchor')
+                _v119_start = "$B echo '=== MGU21 V30 HMI CLIENT WAYLAND EVENTS ==='"
+                _v119_end = "$B echo '=== END MGU21 V28 WAYLAND INPUT TRACE ==='\n"
+                if script.count(_v119_start) != 1 or script.count(_v119_end) != 1:
+                    raise RuntimeError('V119: input report anchors mismatch')
+                _v119_i = script.index(_v119_start)
+                _v119_j = script.index(_v119_end) + len(_v119_end)
+                if _v119_i >= _v119_j:
+                    raise RuntimeError('V119: input report order mismatch')
+                script = script[:_v119_i] + script[_v119_j:]
+            (w/'v30_wayland_trace.txt').write_text('V119: input diagnostics '+('enabled' if _v119_trace else 'disabled')+('; compositor=V197 candidate.\n' if _v197_enabled else '; compositor=original.\n'))
+            (w/'v119_runtime.txt').write_text('input_trace='+str(int(_v119_trace))+'\nfd_ab='+os.environ.get('IDEMU_MGU21_FD_AB','')+'\ndlt_local='+os.environ.get('IDEMU_MGU21_DLT_LOCAL','')+'\n')
+            # IDEMU_MGU21_V164_PERSIST_STARTUP_DIRS
+            _v164_early = '$B mkdir -p /run/wayland /run/hmi /run/dlt-files/dltpipes /run/dbus /mnt/share/hmi /mnt/iba/ibaroot /var/opt/public/sps/sps_rsu/releasenotes /var/opt/public/hmi /var/data\n'
+            _v164_late = 'v16_start persod /usr/bin/persod --ecu=mgu\n'
+            if script.count(_v164_early) != 1 or script.count(_v164_late) != 1:
+                raise RuntimeError('V164: guest directory startup anchors mismatch')
+            script = script.replace(_v164_early, '# V164: create missing emulator share directories before ordinary startup.\n(\n v164_fail() { echo "V164_SHARE_SKIPPED=$1"; exit 1; }\n [ "$($B id -u)" = 0 ] || v164_fail uid\n $B awk \'$2 ~ /^\\/(var|mnt)(\\/|$)/ {bad=1} END{exit bad?1:0}\' /proc/mounts || v164_fail mount\n for d in /mnt /var /var/opt; do [ -d "$d" ] && [ ! -L "$d" ] || v164_fail parent; done\n [ -L /mnt/share ] && [ "$($B readlink /mnt/share)" = /var/opt/hdshare ] || v164_fail link\n for d in /var/opt/hdshare /var/opt/hdshare/hmi; do\n  [ ! -L "$d" ] || v164_fail symlink\n  if [ -e "$d" ]; then [ -d "$d" ] || v164_fail type; fi\n done\n for d in /var/opt/hdshare /var/opt/hdshare/hmi; do\n  if [ ! -d "$d" ]; then $B mkdir -m 755 "$d" || v164_fail mkdir; echo "V164_CREATED=$d"; fi\n done\n [ "$($B readlink -f /mnt/share/hmi)" = /var/opt/hdshare/hmi ] && [ -d /mnt/share/hmi ] || v164_fail verify\n echo V164_SHARE_READY=1\n) || true\n' + _v164_early, 1)
+            script = script.replace(_v164_late, '# V164: honor the selected native tmpfiles rules, before personalization starts.\n(\n v164_fail() { echo "V164_PERSONAL_SKIPPED=$1"; exit 1; }\n [ "$($B id -u)" = 0 ] || v164_fail uid\n $B awk \'$2 ~ /^\\/(var|mnt)(\\/|$)/ {bad=1} END{exit bad?1:0}\' /proc/mounts || v164_fail mount\n for d in /var /var/opt; do [ -d "$d" ] && [ ! -L "$d" ] || v164_fail parent; done\n F=/etc/tmpfiles.d/high/10-recovery-datarw.conf\n i=0\n while [ ! -L /run/tmpfiles.d/10-recovery-datarw.conf ] && [ "$i" -lt 4 ]; do $B sleep 1; i=$((i+1)); done\n [ -f "$F" ] && [ ! -L "$F" ] || v164_fail rules_missing\n [ "$($B readlink -f /run/tmpfiles.d/10-recovery-datarw.conf)" = "$F" ] || v164_fail selected_rules\n U=$($B awk -F: \'$1=="sps_8000" && $3 ~ /^[0-9]+$/ {print $3}\' /etc/passwd)\n G=$($B awk -F: \'$1=="mgu_persist" && $3 ~ /^[0-9]+$/ {print $3}\' /etc/group)\n [ "$U:$G" = 8000:903 ] || v164_fail native_ids\n for x in /var/opt/personal:0710 /var/opt/personal/guest:0710 /var/opt/personal/guest/hmi:0770 /var/opt/personal/valet:0710 /var/opt/personal/valet/hmi:0770; do\n  d=${x%:*}; m=${x#*:}\n  $B awk -v p="$d" -v m="$m" \'$2==p {n++; if($1=="d" && $3==m && $4=="sps_8000" && $5=="mgu_persist") good++} END{exit !(n==1 && good==1)}\' "$F" || v164_fail rule_mismatch\n  [ ! -L "$d" ] || v164_fail symlink\n  if [ -e "$d" ]; then [ -d "$d" ] || v164_fail type; fi\n done\n for x in /var/opt/personal:0710 /var/opt/personal/guest:0710 /var/opt/personal/guest/hmi:0770 /var/opt/personal/valet:0710 /var/opt/personal/valet/hmi:0770; do\n  d=${x%:*}; m=${x#*:}; par=${d%/*}\n  [ -d "$par" ] && [ ! -L "$par" ] && [ ! -L "$d" ] || v164_fail parent_changed\n  if [ ! -d "$d" ]; then\n   $B mkdir -m 0700 "$d" || v164_fail mkdir\n   if ! $B chown "$U:$G" "$d" || ! $B chmod "$m" "$d"; then $B rmdir "$d" 2>/dev/null; v164_fail metadata; fi\n   echo "V164_CREATED=$d"\n  fi\n  [ "$($B stat -c \'%a:%u:%g\' "$d")" = "${m#0}:$U:$G" ] || v164_fail metadata_verify\n done\n echo V164_PERSONAL_READY=1\n) || true\n' + _v164_late, 1)
+            # IDEMU_MGU21_V165_SHARE_RETRY
+            script = script.replace(_v164_late, '# V165: create missing emulator share directories before ordinary startup.\n(\n v164_fail() { echo "V165_SHARE_SKIPPED=$1"; exit 1; }\n [ "$($B id -u)" = 0 ] || v164_fail uid\n $B awk \'$2 ~ /^\\/(var|mnt)(\\/|$)/ {bad=1} END{exit bad?1:0}\' /proc/mounts || v164_fail mount\n for d in /mnt /var /var/opt; do [ -d "$d" ] && [ ! -L "$d" ] || v164_fail parent; done\n [ -L /mnt/share ] && [ "$($B readlink /mnt/share)" = /var/opt/hdshare ] || v164_fail link\n for d in /var/opt/hdshare /var/opt/hdshare/hmi; do\n  [ ! -L "$d" ] || v164_fail symlink\n  if [ -e "$d" ]; then [ -d "$d" ] || v164_fail type; fi\n done\n for d in /var/opt/hdshare /var/opt/hdshare/hmi; do\n  if [ ! -d "$d" ]; then $B mkdir -m 755 "$d" || v164_fail mkdir; echo "V165_CREATED=$d"; fi\n done\n [ "$($B readlink -f /mnt/share/hmi)" = /var/opt/hdshare/hmi ] && [ -d /mnt/share/hmi ] || v164_fail verify\n echo V165_SHARE_READY=1\n) || true\n' + _v164_late, 1)
+            (w/'guest_start.sh').write_text(script); (w/'tscfix.py').write_text(boot.TSCFIX)
+            if shutil.disk_usage(w).free<2*1024**3:raise RuntimeError('Need 2 GiB free for snapshot')
+            with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
+            cmd=[qemu]+flags+['-M','q35','-cpu','Skylake-Client','-accel','tcg,thread=multi','-smp','4','-m','4G','-kernel',str(src/'bzImage'),'-append','console=ttyS2,115200 earlycon=uart8250,io,0x3e8,115200n8 root=/dev/mmcblk0 rootfstype=ext4 rw rootwait ignore_loglevel nokaslr sdhci_pci.power_default_on=1 init=/idemu-mgu21-probe','-device','sdhci-pci','-drive','if=none,id=sd0,file='+str(src/'root.img').replace(',',',,')+',format=raw,snapshot=on','-device','sd-card,drive=sd0','-display','none','-chardev','socket,id=inp,path='+ins+',server=on,wait=off','-serial','chardev:inp','-chardev','socket,id=gl,path='+gs+',server=on,wait=off','-serial','chardev:gl','-serial','stdio','-monitor','none','-nic','none','-no-reboot','-S','-gdb','tcp:127.0.0.1:'+str(port)]
+            (w/'qemu_command.txt').write_text(repr(cmd));lp=w/'console.log';files=[lp.open('wb'),(w/'renderer.log').open('wb'),(w/'tscfix.log').open('wb')]
+            self._spawn('q',cmd,stdin=subprocess.PIPE,stdout=files[0],stderr=subprocess.STDOUT)
+            self._spawn('gl',[str(hb),gs,str(r)],stdout=files[1],stderr=subprocess.STDOUT,env=dict({k:v for k,v in os.environ.items() if k not in ('IDEMU_V13_LEGACY','IDEMU_V14_NO_SHADER_REPAIR')},GLHOST7_VERBOSE='1'))
+            self._spawn('tscfix',[sys.executable,str(w/'tscfix.py'),str(port)],stdout=files[2],stderr=subprocess.STDOUT)
+            self.step='Booting x86 Linux';self.pct=10
+            end=time.monotonic()+420
+            while time.monotonic()<end and not self.stop_ev.is_set():
+                text=boot.readprobe(lp)
+                if self.q.poll() is not None:raise RuntimeError('QEMU exited before shell')
+                if 'IDEMU_MGU21_LIB_PROBE_DONE' in text and re.search(r'(?:^|\n)/ #',text.split('IDEMU_MGU21_LIB_PROBE_DONE',1)[1]):break
+                time.sleep(.5)
+            else:raise RuntimeError('Bootstrap stopped or timed out')
+            if 'IDEMU_MGU21_LOADER_RC=0' not in text:raise RuntimeError('V5 loader verification failed')
+            self.step='Uploading verified graphics bridge';self.pct=20
+            up=boot.SerialUpload(self.q,lp,w/'upload_verification.tsv');(w/'upload_verification.tsv').write_text('path\tbytes\texpected_sha256\tguest_sha256\tmethod\tresult\n')
+            up.batch(['/bin/busybox stty -echo 2>/dev/null || true','/bin/busybox mkdir -p /tmp/idemu-gl','/bin/busybox rm -f /tmp/idemu-gl/verified'])
+            _v111_payloads = {'idemu-gl/'+n:p.read_bytes() for n,p in bridge.items()}
+            _v111_payloads['idemu-gl/libidemu-invalidate.so'] = shim
+            _v111_payloads['idemu-v10.sh'] = script.encode('ascii')
+            _v111_ok = False
+            if not _v111_audit and os.environ.get('IDEMU_MGU21_LEGACY_UPLOAD', '') != '1':
+                import tarfile as _v111_tarfile
+                import gzip as _v111_gzip
+                _v111_buf = io.BytesIO()
+                with _v111_tarfile.open(fileobj=_v111_buf, mode='w', format=_v111_tarfile.USTAR_FORMAT) as _v111_tar:
+                    for _v111_name, _v111_data in _v111_payloads.items():
+                        _v111_info = _v111_tarfile.TarInfo(_v111_name)
+                        _v111_info.size = len(_v111_data)
+                        _v111_info.mode = 0o644
+                        _v111_tar.addfile(_v111_info, io.BytesIO(_v111_data))
+                _v111_blob = _v111_gzip.compress(_v111_buf.getvalue(), compresslevel=6, mtime=0)
+                up.put(_v111_blob, '/tmp/idemu-v111-bundle.tar.gz')
+                _v111_checks = []
+                for _v111_name, _v111_data in _v111_payloads.items():
+                    _v111_path = '/tmp/'+_v111_name
+                    _v111_hash = hashlib.sha256(_v111_data).hexdigest()
+                    _v111_checks.append('[ "$(/bin/busybox sha256sum '+_v111_path+' | /bin/busybox cut -d " " -f 1)" = '+_v111_hash+' ]')
+                _v111_tag = 'V111_BUNDLE_OK_'+os.urandom(6).hex()
+                # IDEMU_MGU21_V118_BUNDLE_FIX: fresh acknowledged response only.
+                _v111_cmd = 'if /bin/busybox tar -xzf /tmp/idemu-v111-bundle.tar.gz -C /tmp && ' + ' && '.join(_v111_checks) + '; then /bin/busybox printf "\\n%s%s\\n" V111_ '+_v111_tag[5:]+'; else /bin/busybox printf "\\n%s%s\\n" V111_ BUNDLE_EXTRACT_OR_HASH_FAILED; fi'
+                _v118_reply = up.batch([_v111_cmd])
+                _v118_pattern = r'(?:/ # )*'+re.escape(_v111_tag)
+                _v111_ok = sum(bool(re.fullmatch(_v118_pattern, line.strip())) for line in _v118_reply.splitlines()) == 1
+                if any(re.fullmatch(r'(?:/ # )*V111_BUNDLE_EXTRACT_OR_HASH_FAILED', line.strip()) for line in _v118_reply.splitlines()):
+                    _v111_ok = False
+                print('V118_BUNDLE_VERIFIED=1 (no duplicate uploads)' if _v111_ok else 'V118_BUNDLE_UNCONFIRMED=1 (verified per-file fallback)', flush=True)
+                if _v111_ok:
+                    with (w/'upload_verification.tsv').open('a') as _v111_f:
+                        for _v111_name, _v111_data in _v111_payloads.items():
+                            _v111_hash = hashlib.sha256(_v111_data).hexdigest()
+                            _v111_f.write(f'/tmp/{_v111_name}\t{len(_v111_data)}\t{_v111_hash}\t{_v111_hash}\tbundle+sha256\tOK\n')
+                (w/'v111_upload.txt').write_text(f'raw_bytes={sum(map(len,_v111_payloads.values()))}\ngzip_bytes={len(_v111_blob)}\nverified={_v111_ok}\n')
+                up.batch(['/bin/busybox rm -f /tmp/idemu-v111-bundle.tar.gz'])
+            if not _v111_ok:
+                if _v111_audit: up.put(bytes(range(256)),'/tmp/idemu-gl/transfer_test')
+                for _v111_name, _v111_data in _v111_payloads.items(): up.put(_v111_data, '/tmp/'+_v111_name)
+            up.batch([': > /tmp/idemu-gl/verified']);up.send('/bin/busybox sh /tmp/idemu-v10.sh </dev/null &');up.send('/bin/busybox stty echo 2>/dev/null || true')
+            if self.stop_ev.is_set():return
+            self._ready=True;self.mux=runtime.ConsoleMux(str(r/'shell.sock'),self._con_write);self.mux.start(); threading.Thread(target=self._console_tail,daemon=True).start();self._start_ssh();self._start_sim();threading.Thread(target=self._input_thread,args=(ins,),daemon=True).start()
+            self.step='Starting Hmi8; manual interaction after first screen';self.pct=45
+            while not self.stop_ev.is_set():
+                if self._stopping:time.sleep(.2);continue
+                if self.q.poll() is not None or self.gl.poll() is not None:raise RuntimeError('QEMU/renderer exited; see logs')
+                if self.state=='booting':
+                    fr=self.frame_rgba()
+                    if fr and fr[3]!=fr[3][:4]*(fr[1]*fr[2]):self.state='running';self.pct=100;self.step='';self._mark('running')
+                    else:self.pct=min(95,45+int((time.time()-self.t0)/4))
+                if re.search(r'^IDEMU_MGU21_V10_DONE\s*$',boot.readprobe(lp),re.M):raise RuntimeError('Guest startup/Hmi8 exited; see console.log')
+                # Do not end the session when the screen is static. User stops it.
+                time.sleep(.3)
+        except Exception as e:
+            if not self.stop_ev.is_set() and not self._stopping:
+                self.err=str(e);self.state='error';(w/'error.txt').write_text(traceback.format_exc());self._kill_children();self.report()
+        finally:
+            for f in files:f.close()
+            self._boot_done.set()
+    def _kill_children(self):
+        self._ready=False
+        with self._inp_lock:
+            if self._inp:
+                try:self._inp.close()
+                except OSError:pass
+                self._inp=None
+        super()._kill_children()
+    def stop(self):
+        if self.state=='stopped':return
+        self._stopping=True
+        try:
+            if self._ready and self.q and self.q.poll() is None:
+                self.guest(': > /tmp/idemu-gl/finish')
+                end=time.monotonic()+15
+                while time.monotonic()<end:
+                    if 'IDEMU_MGU21_V10_DONE' in boot.readprobe(Path(self.logd)/'console.log'):break
+                    time.sleep(.25)
+        except Exception:pass
+        try:
+            png,seq=self.screen_png()
+            if png:(Path(self.logd)/'last_frame.png').write_bytes(png)
+        except Exception:pass
+        super().stop();self._boot_done.wait(5);self.report()
+    def report(self):
+        with self._report_lock:
+            if self._report_done:return
+            stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ');dest=Path.home()/'Downloads'/('MGU21_V20_IDEMU_REPORT_'+stamp+'.zip')
+            with zipfile.ZipFile(dest,'w',zipfile.ZIP_DEFLATED) as z:
+                for p in Path(self.logd).iterdir():
+                    if p.is_file() and not p.is_symlink() and p.suffix in ('.log','.txt','.tsv','.sh','.png'):
+                        if p.stat().st_size<=24*1024**2:z.write(p,p.name)
+                        else:
+                            with p.open('rb') as f:head=f.read(1024**2);f.seek(-8*1024**2,2);tail=f.read()
+                            z.writestr(p.name,head+b'\n[TRUNCATED]\n'+tail)
+                z.writestr('environment.json',json.dumps(self.env,indent=2));z.writestr('result.txt','Native coding unverified; text experiment only.\nError: '+str(self.err)+'\n')
+            with zipfile.ZipFile(dest) as z:
+                if z.testzip():raise RuntimeError('Report CRC error')
+            self._report_done=True;print('REPORT_ZIP='+str(dest),flush=True)

@@ -1,0 +1,11 @@
+{
+  "repo": "/Users/edo/Documents/Code/IDEmu",
+  "sha_before": "a42cdae6080423817cf2622cf18f6b0260f01983cff26876792bfa78d0748f1c",
+  "modified": [
+    "idemu/mgu21.py"
+  ],
+  "created": [
+    "mgu21/bin/idemu-wl-touch",
+    "mgu21/bin/idemu-wl-touch.c"
+  ]
+}

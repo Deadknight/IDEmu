@@ -1,0 +1,18 @@
+{
+  "restored_on_failure": false,
+  "modified": [
+    "idemu/server.py",
+    "idemu/web/run.js",
+    "idemu/web/app.js",
+    "idemu/web/coding.js"
+  ],
+  "created": [
+    "idemu/mgu21.py",
+    "idemu/mgu21_boot.py",
+    "mgu21/guest_start.sh",
+    "mgu21/coding_inventory.json",
+    "mgu21/config.json",
+    "environments/mgu21-g20-lci"
+  ],
+  "orig_repo": "/Users/edo/Documents/Code/IDEmu"
+}

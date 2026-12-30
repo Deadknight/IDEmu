@@ -1,0 +1,17 @@
+{
+  "version": "V31",
+  "stamp": "20261122T183036",
+  "before_sha": "4383387e0d2a5223dbf60b6317ccd2c7d64529aaacfc4726adc8de1a0fd9cc43",
+  "after_sha": "126cec1db7a4d623f7d5db022b4424ab92cb60982340a2c89babad30e50f4ec9",
+  "modified": [
+    "idemu/mgu21.py"
+  ],
+  "unchanged": [
+    "G70",
+    "V29 bridge",
+    "V30 pointer tracing",
+    "QEMU",
+    "coding",
+    "firmware"
+  ]
+}

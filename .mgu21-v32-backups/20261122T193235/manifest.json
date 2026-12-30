@@ -1,0 +1,16 @@
+{
+  "version": "V32",
+  "source_before": "126cec1db7a4d623f7d5db022b4424ab92cb60982340a2c89babad30e50f4ec9",
+  "source_after": "ba30342b931a45cefb8df8917f176116370cad745f884a212b455deb117702ff",
+  "binary_before": "642717a8c626a66c8198a1b4e34590594738ed99cf3f0ca290578e9c22c1e041",
+  "binary_after": "7e386c7acc45eecf125beee0116131b035266aa1331be3a531618d947552b02c",
+  "source_c": "32a89fca65e7eebefd6f27cc6c946bf7e7a1a768efb90c516f436e1ef7364eae",
+  "g70_before": "62dc3ab96f008977fd8061d10f44536b3d73c17360a8bbf160c8734b56253442",
+  "changed": [
+    "idemu/mgu21.py",
+    "mgu21/bin/idemu-wl-touch"
+  ],
+  "created": [
+    "mgu21/bin/idemu-wl-v32.c"
+  ]
+}

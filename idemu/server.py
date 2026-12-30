@@ -2,7 +2,7 @@
 import os, re, subprocess, json, time, shutil, threading, traceback, mimetypes, datetime
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
-from . import catalog, builder, runtime, codegen, coding, coding7, coding8, stats, mgu, mgu7, phone, cluster, cic, vin, sysfiles, hostos
+from . import catalog, builder, runtime, codegen, coding, coding7, coding8, stats, mgu, mgu7, phone, cluster, cic, vin, sysfiles, hostos, mgu21
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENVS = os.path.join(ROOT, 'environments')
@@ -46,7 +46,7 @@ class App:
         env['snapshot'] = self.snapshot_info(eid, env)
         return env
     def snapshot_info(self, eid, env):
-        if env['build']['state'] != 'ready' or env.get('kind') in ('mgu22', 'cic'): return {'valid': False, 'size': 0, 'enabled': env['fast_boot'] and not env.get('kind')}
+        if env['build']['state'] != 'ready' or env.get('kind') in ('mgu22', 'cic', 'mgu21'): return {'valid': False, 'size': 0, 'enabled': env['fast_boot'] and not env.get('kind')}
         e = dict(env); e.pop('build', None); e.pop('snapshot', None)
         try: return (mgu7.Mgu7Runtime if env.get('kind') == 'mgu7' else runtime.Runtime)(self.env_dir(eid), e).snapshot_info()
         except OSError: return {'valid': False, 'size': 0, 'enabled': env['fast_boot']}
@@ -60,6 +60,8 @@ class App:
         b = self.builds.get(eid)
         if b: return {k: b[k] for k in ('state', 'pct', 'step', 'error', 'built_at')}
         d = self.env_dir(eid)
+        if self.env_kind(eid) == 'mgu21':
+            return {'state': 'ready' if mgu21.image_ready() else 'none', 'pct': 100 if mgu21.image_ready() else 0, 'step': 'MGU21 disk', 'error': None, 'built_at': None}
         if self.env_kind(eid) == 'mgu7':
             if mgu7.image_ready(): return {'state': 'ready', 'pct': 100, 'step': 'Pronto', 'error': None, 'built_at': datetime.datetime.fromtimestamp(os.path.getmtime(mgu7.OUT + '/root.img')).isoformat(timespec='seconds')}
             return {'state': 'none', 'pct': 0, 'step': '', 'error': None, 'built_at': None}
@@ -195,6 +197,9 @@ class App:
         if b and b['state'] == 'building': raise ApiError('já compilando')
         if (self.flashes.get(eid) or {}).get('state') == 'running': raise ApiError('aguarde a gravação da codificação terminar')
         k = env.get('kind')
+        if k == 'mgu21':
+            if not mgu21.image_ready(): raise ApiError('MGU21 verified disk image missing')
+            self.builds.pop(eid, None); return
         if k:                                          # CIC, iDrive 7 e 8: a imagem é compartilhada entre os ambientes da geração
             if (k == 'mgu22' and mgu.image_ready()) or (k == 'mgu7' and mgu7.image_ready()) or (k == 'cic' and cic.image_ready()):
                 self.builds.pop(eid, None); return
@@ -284,7 +289,7 @@ class App:
         if not k and self._shim_stale(eid):              # IDEmu atualizado: refaz o shim (correções do guest, como a entrada do rotor) antes de subir
             try: self._rebuild_shim(eid, env); print('shim de %s refeito (bibliotecas do guest mais novas)' % eid)
             except Exception as e: print('aviso: shim de %s não foi refeito (%s); usando o anterior' % (eid, e))
-        self.rt = cic.CicRuntime(self.env_dir(eid), env) if k == 'cic' else mgu.MguRuntime(self.env_dir(eid), env) if k == 'mgu22' else mgu7.Mgu7Runtime(self.env_dir(eid), env) if k == 'mgu7' else runtime.Runtime(self.env_dir(eid), env)
+        self.rt = mgu21.Mgu21Runtime(self.env_dir(eid), env) if k == 'mgu21' else cic.CicRuntime(self.env_dir(eid), env) if k == 'cic' else mgu.MguRuntime(self.env_dir(eid), env) if k == 'mgu22' else mgu7.Mgu7Runtime(self.env_dir(eid), env) if k == 'mgu7' else runtime.Runtime(self.env_dir(eid), env)
         self.last_id = eid
         try: self.rt.start(cold=cold)
         except Exception as e: raise ApiError(str(e), 500)
@@ -292,7 +297,7 @@ class App:
     def coding_info(self, eid):
         env = self.load_env(eid)
         if env.get('kind') == 'cic': raise ApiError('a edição de codificação ainda não existe para o CIC')
-        try: d = coding7.describe(env, self.env_dir(eid)) if env.get('kind') == 'mgu7' else coding8.describe(env, self.env_dir(eid)) if env.get('kind') == 'mgu22' else coding.describe(env, self.env_dir(eid))
+        try: d = mgu21.describe(env, self.env_dir(eid)) if env.get('kind') == 'mgu21' else coding7.describe(env, self.env_dir(eid)) if env.get('kind') == 'mgu7' else coding8.describe(env, self.env_dir(eid)) if env.get('kind') == 'mgu22' else coding.describe(env, self.env_dir(eid))
         except Exception as e: raise ApiError('não foi possível ler os parâmetros de codificação: %s' % e, 500)
         d['running'] = bool(self.rt and self.rt.id == eid and self.rt.state in ('booting', 'running'))
         d['flash'] = self.flash_status(eid)
@@ -306,6 +311,20 @@ class App:
         """Grava a codificação: backup -> aplica -> regenera shim.img -> reinicia a head unit (se estiver ligada) -> confere que o HMI leu a tabela nova."""
         env = self.load_env(eid); env.pop('build', None); env.pop('snapshot', None)
         if env.get('kind') == 'cic': raise ApiError('a gravação de codificação ainda não existe para o CIC')
+        if env.get('kind') == 'mgu21':
+            if self.rt and self.rt.id == eid and self.rt.state in ('booting','running'): raise ApiError('Stop MGU21 before saving experimental text values')
+            try:
+                extra = {} if reset else dict(env.get('coding',{}).get('extra',{}))
+                if restore: extra = coding.read_backup(self.env_dir(eid), restore)['coding'].get('extra',{})
+                for n,v in (changes or {}).items():
+                    if v is None: extra.pop(n,None)
+                    else: extra[n]=v
+                extra=mgu21.validate(extra)
+                bid=coding.backup(env,self.env_dir(eid),note or 'Before experimental MGU21 text change')
+                env['coding']['extra']=extra;self.save_env(env)
+                j={'state':'done','step':2,'steps':['Backup','Save experimental text'], 'error':None,'rows':0,'verified':False,'restarted':False,'backup':bid,'changes':len(changes or {}),'warnings':['NOT real CAFD flashing; Hmi8 native coding effect is unverified.']}
+                self.flashes[eid]=j;return dict(j)
+            except (ValueError,OSError,KeyError,TypeError) as e: raise ApiError(str(e))
         if env.get('kind') in ('mgu7', 'mgu22'): return self.flash7(eid, env, changes, note, reset, restore)
         if self.build_info(eid)['state'] != 'ready': raise ApiError('compile o ambiente antes de gravar a codificação')
         if (self.flashes.get(eid) or {}).get('state') == 'running': raise ApiError('já existe uma gravação em andamento')
@@ -414,7 +433,7 @@ class App:
         try: dec = vin.decode(v, wait=True)
         except ValueError as e: raise ApiError(str(e))
         sug = dec['env']; notes = list(dec.get('notes') or [])
-        gen_env = {'cic': 'id4', 'mgu7': 'id7', 'mgu22': 'id8'}.get(env.get('kind')) or ('id5' if (env['coding'].get('hmi_version') or '').startswith('id5') else 'id6')
+        gen_env = {'cic': 'id4', 'mgu7': 'id7', 'mgu21': 'id8', 'mgu22': 'id8'}.get(env.get('kind')) or ('id5' if (env['coding'].get('hmi_version') or '').startswith('id5') else 'id6')
         upd = {'coding': {'vin': dec['vin']}}
         if not env.get('kind'):
             same_family = sug.get('generation') in ('id5', 'id6')
@@ -616,6 +635,11 @@ class H(BaseHTTPRequestHandler):
             if act in ('update', 'start', 'stop', 'delete', 'duplicate', 'snapshot', 'vin') and m != 'POST': raise ApiError('use POST', 405)
             if act == 'update': return A.update(eid, d)
             if act == 'vin': return A.apply_vin(eid, d.get('vin'), d.get('hu_variant'))
+            # IDEMU_MGU21_V289_PROFILE_PREVIEW
+            if act == 'mgu21-profile' and len(P) == 4:
+                from . import mgu21_profile_preview
+                try: return mgu21_profile_preview.handle(A.load_env(eid), m, P[3], d, ROOT)
+                except (ValueError, OSError, KeyError) as exc: raise ApiError(str(exc))
             if act == 'files':
                 sub = P[3] if len(P) > 3 else ''
                 env = A.load_env(eid)

@@ -1,0 +1,11 @@
+{
+  "version": "V30",
+  "date": "20261122T173000",
+  "before_sha": "3c0ad83a406eec15f0d7457c88c63dff2062c903ab05537587f09a699bd96f64",
+  "after_sha": "4383387e0d2a5223dbf60b6317ccd2c7d64529aaacfc4726adc8de1a0fd9cc43",
+  "modified": [
+    "idemu/mgu21.py"
+  ],
+  "no_binary_changes": true,
+  "purpose": "Hmi8 WAYLAND_DEBUG=client diagnostic only"
+}

@@ -12,6 +12,12 @@
     root.appendChild(page);
     if (!eid) { page.appendChild(h('div', { class: 'placeholder' }, 'Create an environment first.')); return {}; }
     const env = () => IDE.envById(eid) || { id: eid, name: eid };
+    // IDEMU_MGU21_V289_PROFILE_PREVIEW
+    if (env().kind === 'mgu21') {
+      page.appendChild(h('div', {class: 'card', style: 'padding:12px;margin-bottom:12px'},
+        h('button', {class: 'btn', type: 'button', onclick: () => window.open('/mgu21-profile-preview.html?env=' + encodeURIComponent(eid), '_blank', 'noopener')}, 'MGU21 native profile preview'),
+        h('span', {class:'muted small', style:'margin-left:10px'}, 'Offline only — not native flash')));
+    }
 
     const titleEl = h('h1', null, t('Coding'));
     const subEl = h('p', { class: 'sub' });
@@ -19,6 +25,8 @@
     const exportBtn = h('button', { class: 'btn', type: 'button', onclick: exportCoding }, ic('upload', 16), 'Export');
     const fileIn = h('input', { type: 'file', accept: '.json,application/json', hidden: true, onchange: importCoding });
     const importBtn = h('button', { class: 'btn', type: 'button', onclick: () => fileIn.click() }, ic('file', 16), 'Import');
+    // IDEMU_MGU21_V26_OPENCAFD_EXPLORER
+    const openCafdBtn = h('button', { class: 'btn', type: 'button', onclick: () => window.open('/mgu21-cafd.html?env=' + encodeURIComponent(eid), '_blank', 'noopener') }, ic('book', 16), 'MGU21 OpenCAFDMap');
     const resetBtn = h('button', { class: 'btn ghost-danger', type: 'button', onclick: resetFactory }, ic('refresh', 16), 'Reset to factory');
     const search = h('input', { class: 'input', type: 'search', placeholder: 'Search parameters, e.g. video, language, compass', 'aria-label': 'Search parameters' });
     const side = h('nav', { class: 'cod-side', 'aria-label': 'Parameter groups' });
@@ -30,7 +38,7 @@
     const bar = h('div', { class: 'cod-bar card' }, pendEl, h('div', { class: 'spacer' }), discardBtn, flashBtn);
 
     IDE.add(page,
-      h('div', { class: 'page-head' }, h('div', null, titleEl, subEl), h('div', { class: 'row' }, backupsBtn, exportBtn, importBtn, fileIn, resetBtn)),
+      h('div', { class: 'page-head' }, h('div', null, titleEl, subEl), h('div', { class: 'row' }, backupsBtn, exportBtn, importBtn, fileIn, resetBtn, ((env().kind === 'mgu21' || eid.startsWith('mgu21-')) ? openCafdBtn : null))),
       bar,
       h('div', { class: 'cod-grid' },
         h('aside', { class: 'cod-aside card' }, search, side),
@@ -140,7 +148,7 @@
       IDE.clear(pendEl);
       IDE.add(pendEl, n ? h('b', null, t(n === 1 ? '1 change pending' : '{n} changes pending', { n })) : h('span', { class: 'muted' }, t('No pending changes.')),
         h('span', { class: 'muted small' }, S.data.running ? t('Flashing restarts the head unit.') : t('Saved now and applied the next time you start this car.')));
-      flashBtn.disabled = !n; discardBtn.disabled = !n;
+      flashBtn.disabled = !n || (S.data.experimental_text && S.data.running); discardBtn.disabled = !n; if (S.data.experimental_text) { flashBtn.textContent = 'Save text experiment'; pendEl.appendChild(h('p', {class:'muted small'}, 'EXPERIMENTAL: not native CAFD. Stop MGU21 before saving.')); }
     }
     function render() { renderBar(); renderSide(); renderList(); }
     function renderHead() {
@@ -156,9 +164,9 @@
     async function confirmFlash() {
       const risky = Object.keys(S.pending).some((n) => ['BAUREIHE', 'HMI_BRAND', 'HMI_ID_VERSION', 'DISPLAY_SIZE_RESOLUTION', 'CID_DISPLAY_RES'].includes(n));
       IDE.modal({
-        title: t('Flash the coding?'), size: 'md',
+        title: S.data.experimental_text ? 'Save MGU21 text experiment?' : t('Flash the coding?'), size: 'md',
         body: h('div', null,
-          h('p', { class: 'confirm-msg' }, S.data.running ? t('A backup is made first. The head unit restarts and takes about 45 seconds to come back.') : t('A backup is made first. This car is off, so the change applies the next time it starts.')),
+          h('p', { class: 'confirm-msg' }, S.data.experimental_text ? 'Not native CAFD coding. Saves text selections for next experimental boot.' : S.data.running ? t('A backup is made first. The head unit restarts and takes about 45 seconds to come back.') : t('A backup is made first. This car is off, so the change applies the next time it starts.')),
           risky ? h('div', { class: 'note warn' }, ic('alert', 16), h('span', null, t('You are changing a value that defines the car or the interface. The head unit may stop starting; if that happens, restore the backup.'))) : null,
           changesTable()),
         actions: [{ label: t('Cancel') }, { label: t('Flash'), kind: 'primary', icon: 'send', onClick: () => startFlash({ changes: S.pending }) }],
@@ -181,7 +189,7 @@
         if (j.state === 'running') return;
         stop(); IDE.clear(msg);
         if (j.state === 'done') {
-          IDE.add(msg, h('div', { class: 'note ok' }, ic('check', 16), h('span', null, j.restarted ? (j.verified ? t('Done. The HMI read {n} coding rows after restarting.', { n: j.rows_read }) : t('Done.')) : t('Saved. It applies the next time you start this car.'))));
+          IDE.add(msg, h('div', { class: 'note ok' }, ic('check', 16), h('span', null, j.restarted ? (j.verified ? t('Done. The HMI read {n} coding rows after restarting.', { n: j.rows_read }) : t('Done.')) : (S.data.experimental_text ? 'Text choices saved; native effect unverified.' : t('Saved. It applies the next time you start this car.')))));
           (j.warnings || []).forEach((w) => msg.appendChild(h('div', { class: 'note warn' }, ic('alert', 16), h('span', null, w))));
           const b = [h('button', { class: 'btn', type: 'button', onclick: () => m.close() }, t('Close'))];
           if (j.restarted) b.push(h('button', { class: 'btn primary', type: 'button', onclick: () => { m.close(); IDE.go('execucao'); } }, ic('play', 16), t('Open head unit')));
@@ -251,7 +259,7 @@
     async function load() {
       const d = await api('/api/env/' + eid + '/coding');
       if (S.dead) return;
-      S.data = d; renderHead(); render();
+      S.data = d; if(d.experimental_text) S.cat = 'all'; renderHead(); render();
     }
     list.appendChild(h('div', { class: 'loading' }, t('Reading the coding…')));
     renderHead();
